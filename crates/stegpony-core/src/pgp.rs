@@ -15,6 +15,7 @@ use pgp::composed::{Deserializable, SignedPublicKey, SignedSecretKey};
 use pgp::crypto::ecdh::SecretKey as EcdhSecret;
 use pgp::types::{EcdhPublicParams, KeyDetails, Password, PlainSecretParams, PublicParams};
 
+use crate::envelope::PgpFingerprint;
 use crate::error::{Error, Result};
 use crate::keys::{Identity, Recipient};
 
@@ -117,6 +118,121 @@ fn read_public(bytes: &[u8]) -> Result<SignedPublicKey> {
     let (k, _) = SignedSecretKey::from_reader_single(Cursor::new(bytes))
         .map_err(|_| bad("not an OpenPGP key"))?;
     Ok(k.to_public_key())
+}
+
+/// The bytes between the armor lines, decoded. `None` when `bytes` is not armored.
+fn dearmored(bytes: &[u8]) -> Option<Result<Vec<u8>>> {
+    use base64::Engine;
+    let text = std::str::from_utf8(bytes).ok()?;
+    let start = text.find("-----BEGIN PGP ")?;
+    let mut lines = text[start..].lines();
+    lines.next();
+    // Armor headers end at the first empty line.
+    for line in lines.by_ref() {
+        if line.trim().is_empty() {
+            break;
+        }
+    }
+    let mut b64 = String::new();
+    for line in lines {
+        let line = line.trim();
+        if line.starts_with('=') || line.starts_with("-----END") {
+            break;
+        }
+        b64.push_str(line);
+    }
+    Some(
+        base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|_| bad("the armored key is damaged")),
+    )
+}
+
+/// The first packet of a binary OpenPGP stream: its tag and its body.
+fn first_packet(bin: &[u8]) -> Option<(u8, &[u8])> {
+    let b = *bin.first()?;
+    if b & 0x80 == 0 {
+        return None;
+    }
+    let (tag, len, at): (u8, usize, usize) = if b & 0x40 != 0 {
+        let o = *bin.get(1)? as usize;
+        if o < 192 {
+            (b & 0x3F, o, 2)
+        } else if o < 224 {
+            (b & 0x3F, ((o - 192) << 8) + *bin.get(2)? as usize + 192, 3)
+        } else if o == 255 {
+            let n = u32::from_be_bytes(bin.get(2..6)?.try_into().ok()?);
+            (b & 0x3F, n as usize, 6)
+        } else {
+            // A key packet is never written with partial lengths.
+            return None;
+        }
+    } else {
+        let tag = (b >> 2) & 0x0F;
+        match b & 3 {
+            0 => (tag, *bin.get(1)? as usize, 2),
+            1 => (
+                tag,
+                u16::from_be_bytes(bin.get(1..3)?.try_into().ok()?) as usize,
+                3,
+            ),
+            2 => (
+                tag,
+                u32::from_be_bytes(bin.get(1..5)?.try_into().ok()?) as usize,
+                5,
+            ),
+            _ => return None,
+        }
+    };
+    Some((tag, bin.get(at..at.checked_add(len)?)?))
+}
+
+/// The fingerprint of an OpenPGP key's primary key, from a public key, armored or
+/// binary. It is computed from the first packet alone (RFC 9580 section 5.5.4), so the
+/// key may be of any algorithm, including ones this crate cannot otherwise read
+/// (RSA, NIST curves, X448, post-quantum). A secret key file is read too, when it is
+/// of a kind [`recipient_from_pgp`] can parse.
+pub fn primary_fingerprint(bytes: &[u8]) -> Result<PgpFingerprint> {
+    let owned;
+    let bin: &[u8] = match dearmored(bytes) {
+        Some(decoded) => {
+            owned = decoded?;
+            &owned
+        }
+        None => bytes,
+    };
+    let (tag, body) = first_packet(bin).ok_or_else(|| bad("not an OpenPGP key"))?;
+    match tag {
+        6 => {}
+        // A secret key packet's public part has no length of its own, so leave that
+        // to the full parser.
+        5 => {
+            let key = read_public(bytes)?;
+            return PgpFingerprint::from_bytes(key.primary_key.fingerprint().as_bytes());
+        }
+        _ => return Err(bad("not an OpenPGP key")),
+    }
+    let digest: Vec<u8> = match body.first() {
+        Some(4) => {
+            let len = u16::try_from(body.len()).map_err(|_| bad("not an OpenPGP key"))?;
+            let mut h = <sha1::Sha1 as sha1::Digest>::new();
+            sha1::Digest::update(&mut h, [0x99]);
+            sha1::Digest::update(&mut h, len.to_be_bytes());
+            sha1::Digest::update(&mut h, body);
+            sha1::Digest::finalize(h).to_vec()
+        }
+        Some(v @ (5 | 6)) => {
+            use sha2::Digest;
+            let len = u32::try_from(body.len()).map_err(|_| bad("not an OpenPGP key"))?;
+            let mut h = sha2::Sha256::new();
+            h.update([if *v == 5 { 0x9A } else { 0x9B }]);
+            h.update(len.to_be_bytes());
+            h.update(body);
+            h.finalize().to_vec()
+        }
+        _ => return Err(bad("this OpenPGP key version is not supported")),
+    };
+    PgpFingerprint::from_bytes(&digest)
 }
 
 /// Reads a recipient from an OpenPGP public (or secret) key, armored or binary.

@@ -32,6 +32,8 @@ const PK_LOCATE_SALT: &[u8] = b"StegPony/v1/pk-locate";
 const INFO_LOCATE: &[u8] = b"StegPony/v1/locate";
 const INFO_BODY: &[u8] = b"StegPony/v1/body";
 const INFO_PRP: &[u8] = b"StegPony/v1/prp";
+const KEY_LOCATE_SALT: &[u8] = b"StegPony/v1/key-locate";
+const INFO_KEY_BODY: &[u8] = b"StegPony/v1/key-body";
 
 pub const SALT_LEN: usize = 16;
 pub const REPR_LEN: usize = 32;
@@ -41,6 +43,9 @@ pub const TAG_LEN: usize = 16;
 /// Head sizes in bytes.
 pub const PASSPHRASE_HEAD_LEN: usize = SALT_LEN + MASKED_LEN;
 pub const PUBLIC_KEY_HEAD_LEN: usize = REPR_LEN + MASKED_LEN;
+/// An OpenPGP key envelope has the passphrase envelope's head: a salt and the masked
+/// bucket index.
+pub const PGP_KEY_HEAD_LEN: usize = SALT_LEN + MASKED_LEN;
 
 /// Number of entries in the bucket table.
 pub const NUM_BUCKETS: usize = 37;
@@ -64,10 +69,14 @@ pub enum Payload {
         mime: String,
         data: Vec<u8>,
     },
+    /// An OpenPGP message, binary (not armored). The only payload an OpenPGP key
+    /// envelope carries; the other envelopes may carry it too.
+    OpenPgp(Vec<u8>),
 }
 
 const KIND_TEXT: u8 = 1;
 const KIND_FILE: u8 = 2;
+const KIND_OPENPGP: u8 = 3;
 
 impl Payload {
     /// Bytes of plaintext framing this payload needs (before padding and tag).
@@ -77,6 +86,7 @@ impl Payload {
             Payload::File { name, mime, data } => {
                 1 + 4 + 2 + name.len() + 2 + mime.len() + data.len()
             }
+            Payload::OpenPgp(m) => 1 + 4 + m.len(),
         }
     }
 
@@ -95,6 +105,11 @@ impl Payload {
                 out.extend_from_slice(&len_u16(mime.len())?.to_le_bytes());
                 out.extend_from_slice(mime.as_bytes());
                 out.extend_from_slice(data);
+            }
+            Payload::OpenPgp(m) => {
+                out.push(KIND_OPENPGP);
+                out.extend_from_slice(&len_u32(m.len())?.to_le_bytes());
+                out.extend_from_slice(m);
             }
         }
         Ok(())
@@ -116,6 +131,10 @@ impl Payload {
                 let mime = String::from_utf8(r.take(ml)?.to_vec()).ok()?;
                 let data = r.take(n)?.to_vec();
                 Some(Payload::File { name, mime, data })
+            }
+            KIND_OPENPGP => {
+                let n = r.u32()? as usize;
+                Some(Payload::OpenPgp(r.take(n)?.to_vec()))
             }
             _ => None,
         }
@@ -153,11 +172,58 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// The fingerprint of an OpenPGP primary key: 20 bytes for a v4 key, 32 for a v5 or v6
+/// key. It is public, so an envelope keyed by it is found and opened by anyone who has
+/// the key's public half; what it carries must be an OpenPGP message for that key.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct PgpFingerprint(Vec<u8>);
+
+impl PgpFingerprint {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() != 20 && bytes.len() != 32 {
+            return Err(Error::BadKey(
+                "an OpenPGP fingerprint is 20 or 32 bytes".into(),
+            ));
+        }
+        Ok(PgpFingerprint(bytes.to_vec()))
+    }
+
+    /// Hex, either case; spaces are ignored.
+    pub fn from_hex(hex: &str) -> Result<Self> {
+        let digits: Vec<u8> = hex.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+        if !digits.len().is_multiple_of(2) {
+            return Err(Error::BadKey("not an OpenPGP fingerprint".into()));
+        }
+        let mut out = Vec::with_capacity(digits.len() / 2);
+        for pair in digits.chunks_exact(2) {
+            let text = std::str::from_utf8(pair)
+                .map_err(|_| Error::BadKey("not an OpenPGP fingerprint".into()))?;
+            out.push(
+                u8::from_str_radix(text, 16)
+                    .map_err(|_| Error::BadKey("not an OpenPGP fingerprint".into()))?,
+            );
+        }
+        Self::from_bytes(&out)
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Upper-case hex.
+    pub fn to_hex(&self) -> String {
+        self.0.iter().map(|b| format!("{b:02X}")).collect()
+    }
+}
+
 /// The secret a payload is hidden under.
 #[derive(Clone)]
 pub enum HideKey {
     Passphrase(Zeroizing<String>),
     Recipient(Recipient),
+    /// An OpenPGP key of any algorithm, by its primary fingerprint. Not a secret: see
+    /// [`PgpFingerprint`]. Takes a [`Payload::OpenPgp`] only.
+    PgpKey(PgpFingerprint),
 }
 
 /// An X25519 secret held outside the core, such as the decryption key on an OpenPGP
@@ -181,12 +247,16 @@ pub enum RevealKey {
     Identity(Identity),
     /// A key whose secret lives elsewhere; see [`KeyAgreement`].
     External(std::sync::Arc<dyn KeyAgreement>),
+    /// An OpenPGP key, by its primary fingerprint. Finds an envelope hidden with
+    /// [`HideKey::PgpKey`] and returns the OpenPGP message in it, still encrypted.
+    PgpKey(PgpFingerprint),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
     Passphrase,
     PublicKey,
+    PgpKey,
 }
 
 impl Mode {
@@ -194,6 +264,7 @@ impl Mode {
         match self {
             Mode::Passphrase => PASSPHRASE_HEAD_LEN,
             Mode::PublicKey => PUBLIC_KEY_HEAD_LEN,
+            Mode::PgpKey => PGP_KEY_HEAD_LEN,
         }
     }
 }
@@ -217,6 +288,8 @@ pub(crate) struct Locator<'k> {
 pub(crate) struct OpenedHead {
     key: Zeroizing<[u8; 32]>,
     pub bucket: usize,
+    /// Set for an OpenPGP key envelope, whose body opens only as an OpenPGP message.
+    pgp_only: bool,
 }
 
 pub(crate) fn argon2(password: &[u8], salt: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
@@ -247,6 +320,25 @@ pub(crate) fn public_key_locate(recipient: &Recipient) -> Zeroizing<[u8; 32]> {
     hk.expand(INFO_LOCATE, out.as_mut())
         .expect("32 bytes is a valid length");
     out
+}
+
+pub(crate) fn pgp_key_locate(fingerprint: &PgpFingerprint) -> Zeroizing<[u8; 32]> {
+    let hk = Hkdf::<Sha256>::new(Some(KEY_LOCATE_SALT), fingerprint.as_bytes());
+    let mut out = Zeroizing::new([0u8; 32]);
+    hk.expand(INFO_LOCATE, out.as_mut())
+        .expect("32 bytes is a valid length");
+    out
+}
+
+/// Body key material of an OpenPGP key envelope. Everything that goes in is public.
+pub(crate) fn pgp_key_okm(fingerprint: &PgpFingerprint, salt: &[u8]) -> Zeroizing<[u8; 36]> {
+    let mut hkdf_salt = salt.to_vec();
+    hkdf_salt.extend_from_slice(fingerprint.as_bytes());
+    let hk = Hkdf::<Sha256>::new(Some(&hkdf_salt), fingerprint.as_bytes());
+    let mut okm = Zeroizing::new([0u8; 36]);
+    hk.expand(INFO_KEY_BODY, okm.as_mut())
+        .expect("36 bytes is a valid length");
+    okm
 }
 
 /// SipHash key for the position permutation of one slot.
@@ -345,6 +437,24 @@ fn seal_with<R: RngCore + CryptoRng>(
             let okm = body_okm(shared.as_ref(), Some(&salt));
             (Mode::PublicKey, locate, repr.to_vec(), okm)
         }
+        HideKey::PgpKey(fingerprint) => {
+            // The body key comes from public values, so only something already
+            // encrypted for the key may go in.
+            if !matches!(payload, Payload::OpenPgp(_)) {
+                return Err(Error::BadPayload(
+                    "an OpenPGP key hides an OpenPGP message only".into(),
+                ));
+            }
+            let locate = if with_locate {
+                pgp_key_locate(fingerprint)
+            } else {
+                Zeroizing::new([0u8; 32])
+            };
+            let mut salt = [0u8; SALT_LEN];
+            rng.try_fill_bytes(&mut salt).map_err(|_| Error::Rng)?;
+            let okm = pgp_key_okm(fingerprint, &salt);
+            (Mode::PgpKey, locate, salt.to_vec(), okm)
+        }
     };
 
     let (aead_key, mask) = split_okm(&okm);
@@ -426,6 +536,11 @@ pub(crate) fn locators(keys: &[RevealKey]) -> Result<Vec<Locator<'_>>> {
                 locate: public_key_locate(&ext.recipient()),
                 key,
             }),
+            RevealKey::PgpKey(fingerprint) => out.push(Locator {
+                mode: Mode::PgpKey,
+                locate: pgp_key_locate(fingerprint),
+                key,
+            }),
         }
     }
     Ok(out)
@@ -460,7 +575,7 @@ pub(crate) fn open_head(key: &RevealKey, head: &[u8]) -> Result<Option<OpenedHea
                     Zeroizing::new(ext.agree(&point.to_bytes()).map_err(Error::KeyDevice)?),
                     ext.recipient(),
                 ),
-                RevealKey::Passphrase(_) => unreachable!(),
+                RevealKey::Passphrase(_) | RevealKey::PgpKey(_) => unreachable!(),
             };
             if bool::from(shared.ct_eq(&[0u8; 32])) {
                 return Ok(None);
@@ -469,7 +584,14 @@ pub(crate) fn open_head(key: &RevealKey, head: &[u8]) -> Result<Option<OpenedHea
             salt.extend_from_slice(recipient.as_bytes());
             body_okm(shared.as_ref(), Some(&salt))
         }
+        RevealKey::PgpKey(fingerprint) => {
+            if head.len() != PGP_KEY_HEAD_LEN {
+                return Ok(None);
+            }
+            pgp_key_okm(fingerprint, &head[..SALT_LEN])
+        }
     };
+    let pgp_only = matches!(key, RevealKey::PgpKey(_));
     let (key, mask) = split_okm(&okm);
     let masked = &head[head.len() - MASKED_LEN..];
     let mut idx = [0u8; MASKED_LEN];
@@ -480,14 +602,22 @@ pub(crate) fn open_head(key: &RevealKey, head: &[u8]) -> Result<Option<OpenedHea
     if bucket >= NUM_BUCKETS {
         return Ok(None);
     }
-    Ok(Some(OpenedHead { key, bucket }))
+    Ok(Some(OpenedHead {
+        key,
+        bucket,
+        pgp_only,
+    }))
 }
 
 /// Decrypts a body. `None` on any failure.
 pub(crate) fn open_body(opened: &OpenedHead, body: &[u8]) -> Option<Payload> {
     let cipher = ChaCha20Poly1305::new_from_slice(opened.key.as_ref()).ok()?;
     let plain = Zeroizing::new(cipher.decrypt(&Nonce::default(), body).ok()?);
-    Payload::parse(&plain)
+    let payload = Payload::parse(&plain)?;
+    if opened.pgp_only && !matches!(payload, Payload::OpenPgp(_)) {
+        return None;
+    }
+    Some(payload)
 }
 
 #[cfg(test)]
@@ -526,6 +656,7 @@ mod tests {
                 mime: "application/octet-stream".into(),
                 data: vec![1, 2, 3],
             },
+            Payload::OpenPgp(vec![0xC1, 0x03, 9, 9, 9]),
         ] {
             let mut v = Vec::new();
             p.frame_into(&mut v).unwrap();
@@ -574,6 +705,113 @@ mod tests {
             let id = Identity::generate(&mut rng);
             roundtrip(HideKey::Recipient(id.recipient()), RevealKey::Identity(id));
         }
+    }
+
+    fn fingerprint(fill: u8, len: usize) -> PgpFingerprint {
+        PgpFingerprint::from_bytes(&vec![fill; len]).unwrap()
+    }
+
+    #[test]
+    fn pgp_key_roundtrip_for_both_fingerprint_lengths() {
+        for len in [20, 32] {
+            let fp = fingerprint(0xA5, len);
+            let mut rng = ChaCha20Rng::seed_from_u64(6);
+            let p = Payload::OpenPgp(vec![0xC1, 0x03, 1, 2, 3]);
+            let k = bucket_for(p.framed_len(), 0).unwrap();
+            let sealed = seal(&p, &HideKey::PgpKey(fp.clone()), k, &mut rng).unwrap();
+            assert_eq!(sealed.mode, Mode::PgpKey);
+            assert_eq!(sealed.head.len(), PGP_KEY_HEAD_LEN);
+            assert_eq!(sealed.body.len(), bucket_size(k));
+            let keys = [RevealKey::PgpKey(fp)];
+            let locs = locators(&keys).unwrap();
+            assert_eq!(*locs[0].locate, *sealed.locate);
+            let opened = open_head(&keys[0], &sealed.head).unwrap().unwrap();
+            assert_eq!(opened.bucket, k);
+            assert_eq!(open_body(&opened, &sealed.body).unwrap(), p);
+        }
+    }
+
+    #[test]
+    fn pgp_key_takes_an_openpgp_message_only() {
+        let mut rng = ChaCha20Rng::seed_from_u64(7);
+        let fp = fingerprint(1, 20);
+        for p in [
+            Payload::Text("in the clear".into()),
+            Payload::File {
+                name: "a".into(),
+                mime: "b".into(),
+                data: vec![1],
+            },
+        ] {
+            assert!(matches!(
+                seal(&p, &HideKey::PgpKey(fp.clone()), 0, &mut rng),
+                Err(Error::BadPayload(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn pgp_key_reader_refuses_anything_but_an_openpgp_message() {
+        // A body that opens under the key's public values but frames a text.
+        let fp = fingerprint(2, 32);
+        let salt = [9u8; SALT_LEN];
+        let okm = pgp_key_okm(&fp, &salt);
+        let (aead_key, mask) = split_okm(&okm);
+        let mut plain = Vec::new();
+        Payload::Text("forged".into())
+            .frame_into(&mut plain)
+            .unwrap();
+        plain.resize(bucket_size(0) - TAG_LEN, 0);
+        let body = ChaCha20Poly1305::new_from_slice(aead_key.as_ref())
+            .unwrap()
+            .encrypt(&Nonce::default(), plain.as_slice())
+            .unwrap();
+        let mut head = salt.to_vec();
+        head.extend(
+            0u32.to_le_bytes()
+                .iter()
+                .zip(mask.iter())
+                .map(|(a, b)| a ^ b),
+        );
+        let key = RevealKey::PgpKey(fp);
+        let opened = open_head(&key, &head).unwrap().unwrap();
+        assert!(open_body(&opened, &body).is_none());
+    }
+
+    #[test]
+    fn pgp_key_differs_by_fingerprint_and_from_the_other_modes() {
+        let a = fingerprint(3, 20);
+        let b = fingerprint(4, 20);
+        assert_ne!(*pgp_key_locate(&a), *pgp_key_locate(&b));
+        // The same 32 bytes as an X25519 recipient and as a v6 fingerprint give
+        // unrelated positions.
+        let bytes = [5u8; 32];
+        assert_ne!(
+            *pgp_key_locate(&PgpFingerprint::from_bytes(&bytes).unwrap()),
+            *public_key_locate(&Recipient::from_bytes(bytes))
+        );
+        let mut rng = ChaCha20Rng::seed_from_u64(8);
+        let p = Payload::OpenPgp(vec![7; 10]);
+        let sealed = seal(&p, &HideKey::PgpKey(a), 0, &mut rng).unwrap();
+        let wrong = RevealKey::PgpKey(b);
+        if let Some(h) = open_head(&wrong, &sealed.head).unwrap() {
+            assert!(open_body(&h, &sealed.body).is_none());
+        }
+    }
+
+    #[test]
+    fn fingerprint_parsing() {
+        let hex = "665B7415C9D6DA016DEDD4A1FDCF756153178D05";
+        let fp = PgpFingerprint::from_hex(hex).unwrap();
+        assert_eq!(fp.as_bytes().len(), 20);
+        assert_eq!(fp.to_hex(), hex);
+        assert_eq!(
+            PgpFingerprint::from_hex("665b 7415 c9d6 da01 6ded d4a1 fdcf 7561 5317 8d05").unwrap(),
+            fp
+        );
+        assert!(PgpFingerprint::from_hex("665B").is_err());
+        assert!(PgpFingerprint::from_hex("zz").is_err());
+        assert!(PgpFingerprint::from_bytes(&[0; 21]).is_err());
     }
 
     #[test]

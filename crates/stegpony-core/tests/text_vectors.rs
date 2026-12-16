@@ -37,6 +37,7 @@ fn payload_json(p: &Payload) -> Value {
         Payload::File { name, mime, data } => {
             json!({"kind": "file", "name": name, "mime": mime, "data_hex": hex(data)})
         }
+        Payload::OpenPgp(m) => json!({"kind": "openpgp", "data_hex": hex(m)}),
     }
 }
 

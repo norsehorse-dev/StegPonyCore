@@ -26,12 +26,13 @@ mod tests {
 
     use crate::envelope::{
         self, bucket_for, bucket_size, locators, open_body, open_head, seal, HideKey, Mode,
-        Payload, RevealKey, Sealed, REPR_LEN, SALT_LEN,
+        Payload, PgpFingerprint, RevealKey, Sealed, REPR_LEN, SALT_LEN,
     };
     use crate::keys::{Identity, Recipient};
     use crate::lossless::{self, decode_png, encode_png, Raster};
 
     const ENVELOPE: &str = include_str!("../tests/vectors/envelope_vectors.json");
+    const PGP_KEY: &str = include_str!("../tests/vectors/pgp_key_vectors.json");
 
     fn vectors_dir() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/vectors")
@@ -60,6 +61,7 @@ mod tests {
             Payload::File { name, mime, data } => {
                 json!({ "kind": "file", "name": name, "mime": mime, "data_hex": hex(data) })
             }
+            Payload::OpenPgp(m) => json!({ "kind": "openpgp", "data_hex": hex(m) }),
         }
     }
 
@@ -71,6 +73,7 @@ mod tests {
                 mime: s(v, "mime").into(),
                 data: unhex(s(v, "data_hex")),
             },
+            "openpgp" => Payload::OpenPgp(unhex(s(v, "data_hex"))),
             k => panic!("unknown payload kind {k}"),
         }
     }
@@ -168,6 +171,13 @@ mod tests {
                 v["repr_hex"] = json!(hex(&sealed.head[..REPR_LEN]));
                 (v, None)
             }
+            HideKey::PgpKey(fp) => {
+                let salt = &sealed.head[..SALT_LEN];
+                let okm = envelope::pgp_key_okm(fp, salt);
+                v["salt_hex"] = json!(hex(salt));
+                v["okm_hex"] = json!(hex(okm.as_ref()));
+                (v, Some(*okm))
+            }
         }
     }
 
@@ -208,12 +218,12 @@ mod tests {
                 v["okm_hex"] = json!(hex(&okm));
                 okm
             }
-            (HideKey::Passphrase(_), None) => unreachable!(),
+            (_, None) => unreachable!(),
         };
         v["plaintext_hex"] = json!(hex(&plaintext_of(&okm, &sealed.body)));
         let mut case = json!({
             "name": name,
-            "mode": match sealed.mode { Mode::Passphrase => "passphrase", Mode::PublicKey => "public_key" },
+            "mode": match sealed.mode { Mode::Passphrase => "passphrase", Mode::PublicKey => "public_key", Mode::PgpKey => "pgp_key" },
             "bucket": bucket,
             "bucket_size": bucket_size(bucket),
             "payload": payload_json(&payload),
@@ -223,6 +233,7 @@ mod tests {
         match &key {
             HideKey::Passphrase(p) => case["passphrase"] = json!(p.as_str()),
             HideKey::Recipient(r) => case["recipient"] = json!(r.to_age_string()),
+            HideKey::PgpKey(fp) => case["fingerprint"] = json!(fp.to_hex()),
         }
         case["expected"] = v;
         case
@@ -231,6 +242,8 @@ mod tests {
     fn reveal_key(v: &Value) -> RevealKey {
         if let Some(p) = v["passphrase"].as_str() {
             RevealKey::Passphrase(pass(p))
+        } else if let Some(fp) = v["fingerprint"].as_str() {
+            RevealKey::PgpKey(PgpFingerprint::from_hex(fp).expect("fingerprint"))
         } else {
             RevealKey::Identity(Identity::parse(s(v, "identity")).expect("identity"))
         }
@@ -239,6 +252,8 @@ mod tests {
     fn hide_key(case: &Value) -> HideKey {
         if let Some(p) = case["passphrase"].as_str() {
             HideKey::Passphrase(pass(p))
+        } else if let Some(fp) = case["fingerprint"].as_str() {
+            HideKey::PgpKey(PgpFingerprint::from_hex(fp).expect("fingerprint"))
         } else {
             HideKey::Recipient(Recipient::parse(s(case, "recipient")).expect("recipient"))
         }
@@ -246,9 +261,20 @@ mod tests {
 
     #[test]
     fn envelope_vectors_hold() {
-        let doc: Value = serde_json::from_str(ENVELOPE).expect("json");
+        envelope_doc_holds(ENVELOPE, 6);
+    }
+
+    /// The OpenPGP key envelope (FORMAT.md 3.4), added after the files above were
+    /// frozen, so it has a file of its own.
+    #[test]
+    fn pgp_key_vectors_hold() {
+        envelope_doc_holds(PGP_KEY, 3);
+    }
+
+    fn envelope_doc_holds(text: &str, at_least: usize) {
+        let doc: Value = serde_json::from_str(text).expect("json");
         let cases = doc["cases"].as_array().expect("cases");
-        assert!(cases.len() >= 6);
+        assert!(cases.len() >= at_least);
         for case in cases {
             let name = s(case, "name");
             let key = hide_key(case);
@@ -276,7 +302,7 @@ mod tests {
                     got["okm_hex"] = json!(hex(&okm));
                     okm
                 }
-                (HideKey::Passphrase(_), None) => unreachable!(),
+                (_, None) => unreachable!(),
             };
             got["plaintext_hex"] = json!(hex(&plaintext_of(&okm, &sealed.body)));
             for field in got.as_object().unwrap().keys() {
@@ -315,6 +341,7 @@ mod tests {
             RevealKey::Passphrase(p) => json!({ "passphrase": p.as_str() }),
             RevealKey::Identity(id) => json!({ "identity": id.to_age_string() }),
             RevealKey::External(_) => unreachable!("vectors use keys written out in full"),
+            RevealKey::PgpKey(fp) => json!({ "fingerprint": fp.to_hex() }),
         }
     }
 
@@ -323,6 +350,65 @@ mod tests {
             "keys": keys.iter().map(key_json).collect::<Vec<_>>(),
             "expect": expect.map_or(Value::Null, payload_json),
         })
+    }
+
+    /// Writes `tests/vectors/pgp_key_vectors.json`. Run only to create it, never to
+    /// "fix" it. The fingerprints are made up; the payloads are stand-ins shaped like
+    /// the start of an OpenPGP message, since the envelope does not read them.
+    #[test]
+    #[ignore]
+    fn write_pgp_key_vectors() {
+        let v4 = PgpFingerprint::from_hex("665B7415C9D6DA016DEDD4A1FDCF756153178D05").unwrap();
+        let v6 = PgpFingerprint::from_bytes(
+            &(0..32u8)
+                .map(|i| i.wrapping_mul(37).wrapping_add(11))
+                .collect::<Vec<u8>>(),
+        )
+        .unwrap();
+        let short = Payload::OpenPgp(vec![0xC1, 0x03, 0x06, 0x00, 0x19]);
+        let long = Payload::OpenPgp(
+            [0xC1u8, 0xFF, 0x00, 0x00, 0x07, 0x00]
+                .into_iter()
+                .chain((0..1800u32).map(|i| (i * 13 + 5) as u8))
+                .collect(),
+        );
+        let fp_json = |fp: &PgpFingerprint| json!({ "fingerprint": fp.to_hex() });
+        let cases = vec![
+            envelope_case(
+                "pgp key v4 fingerprint",
+                HideKey::PgpKey(v4.clone()),
+                fp_json(&v4),
+                short.clone(),
+                bucket_for(short.framed_len(), 0).unwrap(),
+                31,
+            ),
+            envelope_case(
+                "pgp key v6 fingerprint",
+                HideKey::PgpKey(v6.clone()),
+                fp_json(&v6),
+                short.clone(),
+                bucket_for(short.framed_len(), 0).unwrap(),
+                32,
+            ),
+            envelope_case(
+                "pgp key long message",
+                HideKey::PgpKey(v6.clone()),
+                fp_json(&v6),
+                long.clone(),
+                bucket_for(long.framed_len(), 0).unwrap(),
+                33,
+            ),
+        ];
+        let doc = json!({
+            "format_version": crate::FORMAT_VERSION,
+            "description": "StegPony format v1 OpenPGP key envelope vectors. FORMAT.md sections 2, 3.4 and 4.1. random_hex is every random byte the reference writer drew, in order: the 16-byte salt.",
+            "cases": cases,
+        });
+        std::fs::write(
+            vectors_dir().join("pgp_key_vectors.json"),
+            serde_json::to_string_pretty(&doc).unwrap() + "\n",
+        )
+        .unwrap();
     }
 
     /// Writes `tests/vectors/`. Run only to create the vectors, never to "fix" them.

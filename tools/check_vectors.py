@@ -38,6 +38,8 @@ PK_LOCATE_SALT = b"StegPony/v1/pk-locate"
 INFO_LOCATE = b"StegPony/v1/locate"
 INFO_BODY = b"StegPony/v1/body"
 INFO_PRP = b"StegPony/v1/prp"
+KEY_LOCATE_SALT = b"StegPony/v1/key-locate"
+INFO_KEY_BODY = b"StegPony/v1/key-body"
 NUM_BUCKETS = 37
 MAX_ELEMENTS_PER_SLOT = 2_000_000
 M64 = (1 << 64) - 1
@@ -251,6 +253,9 @@ def frame(p):
     if p["kind"] == "text":
         t = p["text"].encode("utf-8")
         return b"\x01" + struct.pack("<I", len(t)) + t
+    if p["kind"] == "openpgp":
+        m = bytes.fromhex(p["data_hex"])
+        return b"\x03" + struct.pack("<I", len(m)) + m
     name, mime, data = p["name"].encode(), p["mime"].encode(), bytes.fromhex(p["data_hex"])
     return (b"\x02" + struct.pack("<I", len(data)) + struct.pack("<H", len(name)) + name
             + struct.pack("<H", len(mime)) + mime + data)
@@ -267,6 +272,8 @@ def parse(plain):
         ml = struct.unpack("<H", plain[pos:pos + 2])[0]; pos += 2
         mime = plain[pos:pos + ml].decode(); pos += ml
         return {"kind": "file", "name": name, "mime": mime, "data_hex": plain[pos:pos + n].hex()}
+    if kind == 3:
+        return {"kind": "openpgp", "data_hex": plain[5:5 + n].hex()}
     return None
 
 
@@ -294,6 +301,17 @@ def check_envelope(case, report):
         head = salt + bytes(a ^ b for a, b in zip(struct.pack("<I", k), okm[32:]))
         report(f"{name}: content key", content.hex() == exp["content_key_hex"])
         reveal_locate = argon2id(nfc(case["reveal"]["passphrase"]), LOCATE_SALT)
+    elif case["mode"] == "pgp_key":  # FORMAT.md 3.4
+        fp = bytes.fromhex(case["fingerprint"])
+        report(f"{name}: fingerprint length", len(fp) in (20, 32))
+        report(f"{name}: payload is an OpenPGP message", case["payload"]["kind"] == "openpgp")
+        locate = hkdf(KEY_LOCATE_SALT, fp, INFO_LOCATE, 32)
+        salt = rnd[:16]
+        report(f"{name}: random bytes are the salt", len(rnd) == 16)
+        okm = hkdf(salt + fp, fp, INFO_KEY_BODY, 36)
+        head = salt + bytes(a ^ b for a, b in zip(struct.pack("<I", k), okm[32:]))
+        reveal_locate = hkdf(KEY_LOCATE_SALT, bytes.fromhex(case["reveal"]["fingerprint"]),
+                             INFO_LOCATE, 32)
     else:
         identity = bech32_decode(case["reveal"]["identity"], "age-secret-key-")
         recipient = bech32_decode(case["recipient"], "age")
@@ -561,6 +579,9 @@ def main():
         print(("ok    " if ok else "FAIL  ") + what, flush=True)
 
     with open(os.path.join(root, "envelope_vectors.json"), encoding="utf-8") as f:
+        for case in json.load(f)["cases"]:
+            check_envelope(case, report)
+    with open(os.path.join(root, "pgp_key_vectors.json"), encoding="utf-8") as f:
         for case in json.load(f)["cases"]:
             check_envelope(case, report)
 

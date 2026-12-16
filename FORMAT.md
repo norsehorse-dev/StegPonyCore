@@ -18,23 +18,25 @@ Notation: `||` is concatenation, integers are little-endian, `HKDF` is HKDF-SHA2
 | `INFO_LOCATE` | `StegPony/v1/locate` |
 | `INFO_BODY` | `StegPony/v1/body` |
 | `INFO_PRP` | `StegPony/v1/prp` |
+| `KEY_LOCATE_SALT` | `StegPony/v1/key-locate` |
+| `INFO_KEY_BODY` | `StegPony/v1/key-body` |
 | AEAD | ChaCha20-Poly1305 (RFC 8439), 12-byte all-zero nonce, empty associated data |
 
-The all-zero nonce is safe because every body key is used exactly once: it is derived from a fresh random salt (passphrase) or a fresh ephemeral key (public key).
+The all-zero nonce is safe because every body key is used exactly once: it is derived from a fresh random salt (passphrase, OpenPGP key) or a fresh ephemeral key (public key).
 
 ## 2. Payload framing and buckets
 
 The plaintext inside the AEAD is:
 
 ```
-kind      u8      1 = text, 2 = file
+kind      u8      1 = text, 2 = file, 3 = OpenPGP message
 data_len  u32
 if kind == 2:
   name_len  u16
   name      name_len bytes, UTF-8
   mime_len  u16
   mime      mime_len bytes, UTF-8
-data      data_len bytes (UTF-8 for text)
+data      data_len bytes (UTF-8 for text; the binary, unarmored message for kind 3)
 padding   zero bytes up to bucket_size - 16
 ```
 
@@ -90,6 +92,29 @@ A Curve25519 OpenPGP encryption subkey is the same kind of key and may be used i
 
 A slot with nothing in it carries a filler: a random 32-byte locate key, a random 20-byte head, and a random body the size of the bucket in use. It is written exactly like a passphrase envelope and is indistinguishable from one.
 
+### 3.4 OpenPGP key
+
+Added after 1.0.0. Readers before it do not try this envelope and find nothing.
+
+For a recipient whose OpenPGP key has no X25519 key to agree with (RSA, NIST curves, X448, post-quantum), or any OpenPGP key at all. The envelope is keyed by the key's primary fingerprint: 20 bytes for a v4 key, 32 for a v5 or v6 key (RFC 9580 section 5.5.4).
+
+```
+locate   = HKDF(salt = KEY_LOCATE_SALT, ikm = fingerprint, info = INFO_LOCATE, length = 32)
+salt     = 16 random bytes
+okm      = HKDF(salt = salt || fingerprint, ikm = fingerprint, info = INFO_KEY_BODY, length = 36)
+head     = salt || (u32(k) XOR okm[32..36])                20 bytes
+body     = ChaCha20-Poly1305(okm[0..32], nonce = 0, padded plaintext)
+```
+
+Nothing here is secret. Anyone who has the recipient's public key can compute the positions, open the body, and so tell with certainty that something is hidden for that key, and how large it is. The design rule at the top holds only against someone who does not have the public key. What keeps the content private is the payload itself:
+
+- The payload MUST be kind 3, an OpenPGP message encrypted to the recipient. A writer refuses any other kind for this envelope, since it would be readable by anyone with the public key.
+- A reader that opens the body and finds another kind treats the slot as not found.
+
+The head has the passphrase envelope's size and layout, so the slot looks like a passphrase envelope or a filler to anyone without the public key.
+
+Kind 3 may also be carried by the passphrase and public-key envelopes.
+
 ## 4. Slots and embedding
 
 A carrier exposes elements numbered `0..T`. Each element belongs to slot 0, slot 1, or neither, and has an integer value that the writer can move by +1 or -1 at some cost. Its symbol is the value modulo 3 (0, 1 or 2, also for negative values), so either change moves it to a different symbol. Membership and usability must not depend on anything embedding changes.
@@ -118,7 +143,7 @@ Bytes become trits (section 4.3) at 7 trits per started group of 11 bits:
 
 ```
 trits(bits) = 7 * ceil(bits / 11)
-head_trits  = trits(8 * head length)      105 passphrase, 189 public key
+head_trits  = trits(8 * head length)      105 passphrase and OpenPGP key, 189 public key
 head_region = max(n / 16, 8 * head_trits)
 body_region = n - head_region
 ```

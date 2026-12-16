@@ -245,6 +245,10 @@ pub enum Payload {
         mime: String,
         data: Vec<u8>,
     },
+    /// An OpenPGP message, binary. The only payload [`HideSecret::PgpKey`] takes.
+    OpenPgp {
+        data: Vec<u8>,
+    },
 }
 
 impl From<Payload> for stegpony_core::Payload {
@@ -252,6 +256,7 @@ impl From<Payload> for stegpony_core::Payload {
         match p {
             Payload::Text { text } => stegpony_core::Payload::Text(text),
             Payload::File { name, mime, data } => stegpony_core::Payload::File { name, mime, data },
+            Payload::OpenPgp { data } => stegpony_core::Payload::OpenPgp(data),
         }
     }
 }
@@ -261,6 +266,7 @@ impl From<stegpony_core::Payload> for Payload {
         match p {
             stegpony_core::Payload::Text(text) => Payload::Text { text },
             stegpony_core::Payload::File { name, mime, data } => Payload::File { name, mime, data },
+            stegpony_core::Payload::OpenPgp(data) => Payload::OpenPgp { data },
         }
     }
 }
@@ -269,8 +275,18 @@ impl From<stegpony_core::Payload> for Payload {
 /// public key (OpenPGP keys arrive as one through [`pgp_public_key`]).
 #[derive(Clone, uniffi::Enum)]
 pub enum HideSecret {
-    Passphrase { passphrase: String },
-    Recipient { recipient: String },
+    Passphrase {
+        passphrase: String,
+    },
+    Recipient {
+        recipient: String,
+    },
+    /// An OpenPGP key of any algorithm, by its primary fingerprint in hex (from
+    /// [`pgp_primary_fingerprint`]). Not a secret: anyone with the public key can find
+    /// and read what is hidden this way, so it takes a [`Payload::OpenPgp`] only.
+    PgpKey {
+        fingerprint: String,
+    },
 }
 
 impl HideSecret {
@@ -288,6 +304,9 @@ impl HideSecret {
             HideSecret::Recipient { recipient } => {
                 HideKey::Recipient(Recipient::parse(&recipient)?)
             }
+            HideSecret::PgpKey { fingerprint } => {
+                HideKey::PgpKey(stegpony_core::PgpFingerprint::from_hex(&fingerprint)?)
+            }
         })
     }
 }
@@ -296,8 +315,17 @@ impl HideSecret {
 /// (OpenPGP secret keys arrive as one through [`pgp_secret_key`]).
 #[derive(Clone, uniffi::Enum)]
 pub enum RevealSecret {
-    Passphrase { passphrase: String },
-    Identity { identity: String },
+    Passphrase {
+        passphrase: String,
+    },
+    Identity {
+        identity: String,
+    },
+    /// An OpenPGP key, by its primary fingerprint in hex. What it finds is a
+    /// [`Payload::OpenPgp`], still encrypted.
+    PgpKey {
+        fingerprint: String,
+    },
 }
 
 impl RevealSecret {
@@ -309,6 +337,9 @@ impl RevealSecret {
             RevealSecret::Identity { identity } => {
                 let identity = Zeroizing::new(identity);
                 RevealKey::Identity(Identity::parse(&identity)?)
+            }
+            RevealSecret::PgpKey { fingerprint } => {
+                RevealKey::PgpKey(stegpony_core::PgpFingerprint::from_hex(&fingerprint)?)
             }
         })
     }
@@ -543,6 +574,13 @@ impl Cover {
 #[uniffi::export]
 pub fn text_payload_len(text: String) -> u64 {
     stegpony_core::Payload::Text(text).framed_len() as u64
+}
+
+/// Size of an OpenPGP message payload of `size` bytes, for [`Cover::fit`] and
+/// [`text_fit`].
+#[uniffi::export]
+pub fn openpgp_payload_len(size: u64) -> u64 {
+    stegpony_core::Payload::OpenPgp(Vec::new()).framed_len() as u64 + size
 }
 
 /// Size of a file payload of `size` bytes, for [`Cover::fit`] and [`text_fit`], without handing the
@@ -896,6 +934,14 @@ pub struct PgpSecretKey {
 #[uniffi::export]
 pub fn pgp_public_key(key: Vec<u8>) -> Result<PgpKeyInfo> {
     Ok(pgp::recipient_from_pgp(&key)?.into())
+}
+
+/// The primary fingerprint of an OpenPGP public key of any algorithm, armored or
+/// binary, in upper-case hex: what [`HideSecret::PgpKey`] and [`RevealSecret::PgpKey`]
+/// take.
+#[uniffi::export]
+pub fn pgp_primary_fingerprint(key: Vec<u8>) -> Result<String> {
+    Ok(pgp::primary_fingerprint(&key)?.to_hex())
 }
 
 /// Unlocks a Curve25519 OpenPGP secret key. Try an empty passphrase first: an

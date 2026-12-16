@@ -124,7 +124,7 @@ pub fn reveal_stream(stream: &[u8], keys: &[RevealKey]) -> Result<Option<Payload
             let (area, body) = slot.split_at(HEAD_AREA);
             for key in &group {
                 let head_len = match key {
-                    RevealKey::Passphrase(_) => PASSPHRASE_HEAD_LEN,
+                    RevealKey::Passphrase(_) | RevealKey::PgpKey(_) => PASSPHRASE_HEAD_LEN,
                     RevealKey::Identity(_) | RevealKey::External(_) => Mode::PublicKey.head_len(),
                 };
                 let Some(opened) = open_head(key, &area[..head_len])? else {

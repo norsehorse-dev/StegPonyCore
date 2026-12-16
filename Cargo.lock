@@ -2741,6 +2741,7 @@ version = "1.0.0"
 dependencies = [
  "age",
  "argon2 0.6.0",
+ "base64",
  "bech32 0.12.0",
  "chacha20poly1305 0.11.0",
  "curve25519-elligator2",
@@ -2751,6 +2752,7 @@ dependencies = [
  "rand_core 0.6.4",
  "rayon",
  "serde_json",
+ "sha1",
  "sha2 0.11.1",
  "siphasher",
  "subtle",

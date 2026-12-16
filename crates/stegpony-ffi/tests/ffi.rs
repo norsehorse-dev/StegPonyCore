@@ -431,3 +431,45 @@ fn channel_preparation_reports_unsupported_covers() {
         StegError::PreparationFailed { .. }
     ));
 }
+
+#[test]
+fn openpgp_message_for_an_openpgp_key() {
+    let key = fixture("pgp/v4_rsa_public.asc");
+    let fingerprint = pgp_primary_fingerprint(key).unwrap();
+    assert_eq!(fingerprint.len(), 40);
+    let message = vec![0xC1u8; 1832];
+    let cover = Cover::new(fixture("cover_rgb.png")).unwrap();
+    let fit = cover
+        .fit(
+            ImageMode::Lossless,
+            openpgp_payload_len(message.len() as u64),
+            None,
+        )
+        .unwrap();
+    assert!(fit.fits);
+    let secret = || HideSecret::PgpKey {
+        fingerprint: fingerprint.clone(),
+    };
+    let payload = Payload::OpenPgp {
+        data: message.clone(),
+    };
+    let out = cover
+        .hide(ImageMode::Lossless, payload.clone(), secret(), None, false)
+        .unwrap();
+    let with = |fp: &str| {
+        reveal(
+            out.image.clone(),
+            vec![RevealSecret::PgpKey {
+                fingerprint: fp.into(),
+            }],
+            vec![],
+        )
+        .unwrap()
+    };
+    assert_eq!(with(&fingerprint), Some(payload));
+    assert_eq!(with(&"00".repeat(20)), None);
+    assert!(cover
+        .hide(ImageMode::Lossless, text("plain"), secret(), None, false)
+        .is_err());
+    assert!(pgp_primary_fingerprint(b"not a key".to_vec()).is_err());
+}

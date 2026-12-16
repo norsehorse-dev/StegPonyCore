@@ -313,6 +313,14 @@ fn reveal(a: RevealArgs) -> Result<()> {
             fs::write(&path, data).with_context(|| format!("writing {}", path.display()))?;
             eprintln!("wrote {}", path.display());
         }
+        Some(Payload::OpenPgp(message)) => {
+            let path = safe_output_path(&a.out_dir, "message.pgp")?;
+            fs::write(&path, message).with_context(|| format!("writing {}", path.display()))?;
+            eprintln!(
+                "wrote {} (an OpenPGP message, still encrypted)",
+                path.display()
+            );
+        }
     }
     Ok(())
 }

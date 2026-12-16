@@ -6,8 +6,8 @@ use pgp::composed::{
 use pgp::types::KeyVersion;
 use rand_chacha::{rand_core::SeedableRng, ChaCha20Rng};
 use stegpony_core::jpeg::carrier;
-use stegpony_core::pgp::{identity_from_pgp, recipient_from_pgp};
-use stegpony_core::{Error, HideKey, Payload, RevealKey};
+use stegpony_core::pgp::{identity_from_pgp, primary_fingerprint, recipient_from_pgp};
+use stegpony_core::{lossless, Error, HideKey, Payload, PgpFingerprint, RevealKey};
 
 const PASS: &str = "stegpony test";
 const PRIMARY: &str = "665B7415C9D6DA016DEDD4A1FDCF756153178D05";
@@ -111,6 +111,131 @@ fn v6_x25519_key_round_trip() {
     assert_eq!(info, r);
     assert_eq!(id.recipient(), r.recipient);
     assert_eq!(r.subkey_fingerprint.len(), 64); // v6 fingerprints are SHA-256
+}
+
+#[test]
+fn primary_fingerprint_of_a_gnupg_v4_key() {
+    for f in [
+        "pgp/v4_cv25519_public.asc",
+        "pgp/v4_cv25519_secret.asc",
+        "pgp/v4_cv25519_stub_secret.asc",
+    ] {
+        assert_eq!(
+            primary_fingerprint(&fixture(f)).unwrap().to_hex(),
+            PRIMARY,
+            "{f}"
+        );
+    }
+    // Keys recipient_from_pgp refuses still have a fingerprint.
+    for f in ["pgp/v4_rsa_public.asc", "pgp/v4_p256_public.asc"] {
+        assert_eq!(
+            primary_fingerprint(&fixture(f)).unwrap().as_bytes().len(),
+            20,
+            "{f}"
+        );
+    }
+    assert!(primary_fingerprint(b"not a key").is_err());
+    assert!(primary_fingerprint(b"").is_err());
+}
+
+#[test]
+fn primary_fingerprint_of_a_v6_key_matches_rpgp() {
+    use pgp::ser::Serialize;
+    use pgp::types::KeyDetails;
+    let mut rng = ChaCha20Rng::seed_from_u64(62);
+    let key = SecretKeyParamsBuilder::default()
+        .version(KeyVersion::V6)
+        .key_type(KeyType::Ed25519)
+        .can_certify(true)
+        .primary_user_id("V6 Fingerprint <v6fp@example.invalid>".into())
+        .build()
+        .unwrap()
+        .generate(&mut rng)
+        .unwrap();
+    let public: SignedPublicKey = key.to_public_key();
+    let expected = public.primary_key.fingerprint();
+    let armored = public.to_armored_string(Default::default()).unwrap();
+    let binary = public.to_bytes().unwrap();
+    for bytes in [armored.as_bytes(), binary.as_slice()] {
+        let fp = primary_fingerprint(bytes).unwrap();
+        assert_eq!(fp.as_bytes(), expected.as_bytes());
+        assert_eq!(fp.as_bytes().len(), 32);
+    }
+}
+
+#[test]
+fn primary_fingerprint_does_not_need_to_know_the_algorithm() {
+    // A v6 public key packet of an algorithm this crate has no code for (36,
+    // ML-KEM-1024 with X448, as an encryption-only primary would never be, but the
+    // fingerprint does not care): version, creation time, algorithm, material length,
+    // material.
+    let material: Vec<u8> = (0..300u32).map(|i| (i * 31 + 7) as u8).collect();
+    let mut body = vec![6, 0x65, 0x4F, 0x00, 0x00, 36];
+    body.extend_from_slice(&(material.len() as u32).to_be_bytes());
+    body.extend_from_slice(&material);
+    let mut packet = vec![0xC6, 0xFF];
+    packet.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    packet.extend_from_slice(&body);
+    // Whatever follows the first packet is not read.
+    packet.extend_from_slice(&[0xCD, 0x01, b'x']);
+
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update([0x9B]);
+    h.update((body.len() as u32).to_be_bytes());
+    h.update(&body);
+    let fp = primary_fingerprint(&packet).unwrap();
+    assert_eq!(fp.as_bytes(), h.finalize().as_slice());
+}
+
+#[test]
+fn hide_an_openpgp_message_for_a_key_of_any_kind() {
+    let cover = fixture("cover_rgb.png");
+    // An RSA key: no Curve25519 subkey, so the public-key envelope refuses it.
+    let rsa = fixture("pgp/v4_rsa_public.asc");
+    assert!(recipient_from_pgp(&rsa).is_err());
+    let fp = primary_fingerprint(&rsa).unwrap();
+    let other = PgpFingerprint::from_hex(PRIMARY).unwrap();
+    // A stand-in for a message PGPony made for that key.
+    let message = Payload::OpenPgp((0..1832u32).map(|i| (i * 11 + 1) as u8).collect());
+    let mut rng = ChaCha20Rng::seed_from_u64(63);
+    let out = lossless::hide(
+        &cover,
+        (&message, &HideKey::PgpKey(fp.clone())),
+        None,
+        &mut rng,
+    )
+    .unwrap();
+    assert_eq!(
+        lossless::reveal(&out.png, &[RevealKey::PgpKey(fp.clone())]).unwrap(),
+        Some(message.clone())
+    );
+    assert_eq!(
+        lossless::reveal(&out.png, &[RevealKey::PgpKey(other.clone())]).unwrap(),
+        None
+    );
+    // Other keys are tried alongside without getting in the way.
+    assert_eq!(
+        lossless::reveal(
+            &out.png,
+            &[
+                RevealKey::Passphrase(zeroize::Zeroizing::new("nope".into())),
+                RevealKey::PgpKey(other),
+                RevealKey::PgpKey(fp.clone()),
+            ]
+        )
+        .unwrap(),
+        Some(message.clone())
+    );
+    // Text is refused for this kind of key: it would be readable by anyone with the
+    // public key.
+    let refused = lossless::hide(
+        &cover,
+        (&Payload::Text("plain".into()), &HideKey::PgpKey(fp)),
+        None,
+        &mut rng,
+    );
+    assert!(matches!(refused, Err(Error::BadPayload(_))));
 }
 
 #[test]
