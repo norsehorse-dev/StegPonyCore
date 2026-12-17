@@ -944,6 +944,13 @@ pub fn pgp_primary_fingerprint(key: Vec<u8>) -> Result<String> {
     Ok(pgp::primary_fingerprint(&key)?.to_hex())
 }
 
+/// The User IDs of an OpenPGP public key of any algorithm, armored or binary, for
+/// showing which key was picked. They are read as written and not verified.
+#[uniffi::export]
+pub fn pgp_user_ids(key: Vec<u8>) -> Result<Vec<String>> {
+    Ok(pgp::key_user_ids(&key)?)
+}
+
 /// Unlocks a Curve25519 OpenPGP secret key. Try an empty passphrase first: an
 /// unprotected key opens with it, and a protected one answers
 /// [`StegError::WrongPassphrase`].

@@ -148,8 +148,8 @@ fn dearmored(bytes: &[u8]) -> Option<Result<Vec<u8>>> {
     )
 }
 
-/// The first packet of a binary OpenPGP stream: its tag and its body.
-fn first_packet(bin: &[u8]) -> Option<(u8, &[u8])> {
+/// The first packet of a binary OpenPGP stream: its tag, its body and what follows it.
+fn first_packet(bin: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     let b = *bin.first()?;
     if b & 0x80 == 0 {
         return None;
@@ -184,7 +184,8 @@ fn first_packet(bin: &[u8]) -> Option<(u8, &[u8])> {
             _ => return None,
         }
     };
-    Some((tag, bin.get(at..at.checked_add(len)?)?))
+    let end = at.checked_add(len)?;
+    Some((tag, bin.get(at..end)?, &bin[end..]))
 }
 
 /// The fingerprint of an OpenPGP key's primary key, from a public key, armored or
@@ -201,7 +202,7 @@ pub fn primary_fingerprint(bytes: &[u8]) -> Result<PgpFingerprint> {
         }
         None => bytes,
     };
-    let (tag, body) = first_packet(bin).ok_or_else(|| bad("not an OpenPGP key"))?;
+    let (tag, body, _) = first_packet(bin).ok_or_else(|| bad("not an OpenPGP key"))?;
     match tag {
         6 => {}
         // A secret key packet's public part has no length of its own, so leave that
@@ -233,6 +234,43 @@ pub fn primary_fingerprint(bytes: &[u8]) -> Result<PgpFingerprint> {
         _ => return Err(bad("this OpenPGP key version is not supported")),
     };
     PgpFingerprint::from_bytes(&digest)
+}
+
+/// The User IDs of an OpenPGP public key, armored or binary, in the order the key
+/// lists them. Like [`primary_fingerprint`] this walks the packets without reading
+/// the key material, so the key may be of any algorithm. The User IDs are not checked
+/// against their self-signatures: they are for showing which key was picked, never
+/// for deciding anything.
+pub fn key_user_ids(bytes: &[u8]) -> Result<Vec<String>> {
+    let owned;
+    let mut rest: &[u8] = match dearmored(bytes) {
+        Some(decoded) => {
+            owned = decoded?;
+            &owned
+        }
+        None => bytes,
+    };
+    let mut ids = Vec::new();
+    let mut first = true;
+    while !rest.is_empty() {
+        let (tag, body, after) = first_packet(rest).ok_or_else(|| bad("not an OpenPGP key"))?;
+        if first && tag != 6 && tag != 5 {
+            return Err(bad("not an OpenPGP key"));
+        }
+        // A second primary key packet starts another key: the names are the first one's.
+        if !first && (tag == 6 || tag == 5) {
+            break;
+        }
+        first = false;
+        if tag == 13 {
+            ids.push(String::from_utf8_lossy(body).into_owned());
+        }
+        rest = after;
+    }
+    if first {
+        return Err(bad("not an OpenPGP key"));
+    }
+    Ok(ids)
 }
 
 /// Reads a recipient from an OpenPGP public (or secret) key, armored or binary.

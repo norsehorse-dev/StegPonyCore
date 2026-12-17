@@ -6,7 +6,9 @@ use pgp::composed::{
 use pgp::types::KeyVersion;
 use rand_chacha::{rand_core::SeedableRng, ChaCha20Rng};
 use stegpony_core::jpeg::carrier;
-use stegpony_core::pgp::{identity_from_pgp, primary_fingerprint, recipient_from_pgp};
+use stegpony_core::pgp::{
+    identity_from_pgp, key_user_ids, primary_fingerprint, recipient_from_pgp,
+};
 use stegpony_core::{lossless, Error, HideKey, Payload, PgpFingerprint, RevealKey};
 
 const PASS: &str = "stegpony test";
@@ -160,6 +162,10 @@ fn primary_fingerprint_of_a_v6_key_matches_rpgp() {
         let fp = primary_fingerprint(bytes).unwrap();
         assert_eq!(fp.as_bytes(), expected.as_bytes());
         assert_eq!(fp.as_bytes().len(), 32);
+        assert_eq!(
+            key_user_ids(bytes).unwrap(),
+            vec!["V6 Fingerprint <v6fp@example.invalid>".to_string()]
+        );
     }
 }
 
@@ -257,4 +263,21 @@ fn hide_for_a_pgp_key_and_reveal_with_it() {
         carrier::reveal(&out.jpeg, &[RevealKey::Identity(id)]).unwrap(),
         Some(p)
     );
+}
+
+#[test]
+fn user_ids_of_keys_of_any_kind() {
+    for f in [
+        "pgp/v4_cv25519_public.asc",
+        "pgp/v4_rsa_public.asc",
+        "pgp/v4_p256_public.asc",
+    ] {
+        let ids = key_user_ids(&fixture(f)).unwrap();
+        assert!(!ids.is_empty(), "{f}");
+        assert!(ids.iter().all(|id| !id.is_empty()), "{f}");
+    }
+    assert!(key_user_ids(b"not a key").is_err());
+    assert!(key_user_ids(b"").is_err());
+    // A message is not a key: its first packet is not a key packet.
+    assert!(key_user_ids(&[0xC1, 0x01, 0x00]).is_err());
 }

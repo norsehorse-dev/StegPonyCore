@@ -435,8 +435,9 @@ fn channel_preparation_reports_unsupported_covers() {
 #[test]
 fn openpgp_message_for_an_openpgp_key() {
     let key = fixture("pgp/v4_rsa_public.asc");
-    let fingerprint = pgp_primary_fingerprint(key).unwrap();
+    let fingerprint = pgp_primary_fingerprint(key.clone()).unwrap();
     assert_eq!(fingerprint.len(), 40);
+    assert!(!pgp_user_ids(key).unwrap().is_empty());
     let message = vec![0xC1u8; 1832];
     let cover = Cover::new(fixture("cover_rgb.png")).unwrap();
     let fit = cover
